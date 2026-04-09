@@ -1,0 +1,110 @@
+version: "3.9"
+
+# Heartstamp — Intelligent Visual Pipeline
+#
+# Start order enforced by healthchecks:
+#   postgres → ai_worker (model loading) → gateway → frontend
+#
+# Key design choices:
+#   - ai_worker has a strict /health readiness gate: the service returns 503
+#     until CLIP is fully loaded into memory. Gateway's depends_on waits for
+#     this before starting.
+#   - model_cache volume persists the ONNX export across restarts so the
+#     ~60 s first-time export only runs once.
+#   - The Gateway never imports torch; only ai_worker carries that weight.
+
+services:
+  # ──────────────────────────────────────────────────────────────────────────
+  # PostgreSQL with pgvector extension
+  # ──────────────────────────────────────────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: heartstamp
+      POSTGRES_PASSWORD: heartstamp
+      POSTGRES_DB: heartstamp
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U heartstamp -d heartstamp"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # AI Worker — CLIP ONNX inference service
+  # Loads the model before marking itself healthy; Gateway waits.
+  # ──────────────────────────────────────────────────────────────────────────
+  ai_worker:
+    build:
+      context: .
+      dockerfile: ai_worker/Dockerfile
+    environment:
+      CLIP_MODEL_ID: openai/clip-vit-base-patch32
+      MODEL_CACHE_DIR: /app/model_cache
+    volumes:
+      # Persist exported ONNX models — avoids ~60 s re-export on every restart
+      - model_cache:/app/model_cache
+    ports:
+      - "8001:8001"
+    healthcheck:
+      # The /health endpoint returns 503 until CLIP is fully loaded
+      test: ["CMD-SHELL", "curl -sf http://localhost:8001/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 120s   # allow time for first-time ONNX export
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Gateway — FastAPI orchestrator
+  # ──────────────────────────────────────────────────────────────────────────
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://heartstamp:heartstamp@postgres:5432/heartstamp
+      AI_WORKER_URL: http://ai_worker:8001
+      AI_WORKER_TIMEOUT: "120"
+      CORS_ORIGINS: '["http://localhost:3000","http://frontend:3000"]'
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ai_worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Frontend — Next.js
+  # The Dockerfile runs generate_types.py during the build so TypeScript types
+  # are always in sync with the Python schemas at image-build time.
+  # ──────────────────────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      # Used server-side by Next.js rewrites (not exposed to the browser)
+      GATEWAY_INTERNAL_URL: http://gateway:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  model_cache:
